@@ -251,8 +251,9 @@
       return items;
     };
 
+    // --- 強化版: 住所文字列の抽出ロジック ---
     const extractJpAddress = (addr) => {
-      if (!addr) return { pref: '不明', city: '不明', full: '不明' };
+      if (!addr) return { pref: '不明', city: '不明', full: '不明', raw: {} };
       const pref = addr.province || addr.state || '不明';
       let city = addr.city || addr.borough || addr.town || addr.village || addr.county || '';
       if (!city || city === pref) {
@@ -260,7 +261,33 @@
       }
       if (!city) city = '取得済み';
       const full = [pref !== '不明' ? pref : '', city !== '取得済み' ? city : ''].filter(Boolean).join(' ') || '不明';
-      return { pref, city, full };
+      return { pref, city, full, raw: addr };
+    };
+
+    // --- 強化版: JCC/JCGの照合ロジック ---
+    const matchJccToAddress = (ext) => {
+      if (!ext || !ext.pref) return null;
+      const candidates = BUILTIN_JCC_DB.filter(r => !r.pref || r.pref === ext.pref);
+      
+      // 区(6桁)等の長いコードを優先判定するためコード長で降順ソート
+      candidates.sort((a, b) => b.code.length - a.code.length);
+      
+      // Nominatimの住所パーツすべてを検索対象とする
+      const addrVals = Object.values(ext.raw || {}).map(v => String(v));
+      
+      // 1. 完全一致（「〜市」「〜区」「〜郡」などが付いている場合も考慮）
+      for (let r of candidates) {
+        if (addrVals.some(v => v === r.city || v === r.city + '市' || v === r.city + '区' || v === r.city + '郡' || v === r.city + '町' || v === r.city + '村')) {
+          return r;
+        }
+      }
+      // 2. 部分一致フォールバック（例: 「浜松市中区」の中に「中区」が含まれるか判定。1文字の過剰ヒットを避けるため2文字以上で判定）
+      for (let r of candidates) {
+        if (r.city.length >= 2 && addrVals.some(v => v.includes(r.city))) {
+          return r;
+        }
+      }
+      return null;
     };
 
     const formatTime = (d) => d.toLocaleTimeString('ja-JP', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -415,7 +442,7 @@
 
       return (
         <DashboardCard
-          title={showImported ? 'Nearby POTA & SOTA (取込CSV)' : '周辺の公園・山頂 (OSM実データ)'}
+          title={showImported ? 'Nearby POTA & SOTA (公式CSV読込)' : '周辺の公園・山頂 (OSM実データ)'}
           icon={Activity}
           right={
             <div className="flex items-center gap-2">
@@ -475,11 +502,11 @@
 
           <div className="mt-3 pt-3 border-t border-gray-700 flex flex-wrap items-center justify-between gap-2 text-xs text-gray-400">
             <div className="flex items-center gap-2">
-              <label className="bg-gray-900 hover:bg-gray-700 border border-gray-600 px-2.5 py-1 rounded text-gray-200 cursor-pointer flex items-center gap-1">
+              <label className="bg-gray-900 hover:bg-gray-700 border border-gray-600 px-2.5 py-1 rounded text-green-400 font-bold cursor-pointer flex items-center gap-1 shadow-sm">
                 <Upload size={12} /> POTA
                 <input type="file" accept=".csv" className="hidden" onChange={(e) => onImportSpots(e, 'POTA')} />
               </label>
-              <label className="bg-gray-900 hover:bg-gray-700 border border-gray-600 px-2.5 py-1 rounded text-gray-200 cursor-pointer flex items-center gap-1">
+              <label className="bg-gray-900 hover:bg-gray-700 border border-gray-600 px-2.5 py-1 rounded text-red-400 font-bold cursor-pointer flex items-center gap-1 shadow-sm">
                 <Upload size={12} /> SOTA
                 <input type="file" accept=".csv" className="hidden" onChange={(e) => onImportSpots(e, 'SOTA')} />
               </label>
@@ -492,7 +519,7 @@
             <span>
               {hasImported
                 ? `読込済: POTA ${importedSpots.pota.length} / SOTA ${importedSpots.sota.length}`
-                : '公式IDはCSV読込で表示'}
+                : '確実な番号は公式CSVを取り込んでください'}
             </span>
           </div>
         </DashboardCard>
@@ -547,7 +574,7 @@
         const data = await res.json();
         const ext = extractJpAddress(data && data.address);
         const area = PREF_TO_AREA[ext.pref] || '-';
-        const jccHit = BUILTIN_JCC_DB.find((r) => ext.city && r.city && (ext.city === r.city || r.city.indexOf(ext.city) !== -1) && (!r.pref || r.pref === ext.pref));
+        const jccHit = matchJccToAddress(ext);
         const gl = calculateGridLocator(lat, lng);
         const dist = gps.lat !== null ? haversineKm(gps.lat, gps.lng, lat, lng) : null;
         const brg = gps.lat !== null ? bearingDeg(gps.lat, gps.lng, lat, lng) : null;
@@ -585,7 +612,7 @@
             const lng = parseFloat(top.lon);
             const ext = extractJpAddress(top.address);
             const area = PREF_TO_AREA[ext.pref] || '-';
-            const jccHit = BUILTIN_JCC_DB.find((r) => ext.city && r.city && (ext.city === r.city || r.city.indexOf(ext.city) !== -1) && (!r.pref || r.pref === ext.pref));
+            const jccHit = matchJccToAddress(ext);
             const result = {
               query: q,
               source: '地名検索',
@@ -983,7 +1010,7 @@
         altitudeAccuracy: null, heading: null, speed: null,
         timestamp: null, updates: 0, status: 'init', errorMsg: ''
       });
-      const [address, setAddress] = useState({ pref: '測位待ち...', city: '', full: '', status: 'waiting' });
+      const [address, setAddress] = useState({ pref: '測位待ち...', city: '', full: '', raw: {}, status: 'waiting' });
       const lastGeocodeRef = useRef(null);
       const lastOsmFetchRef = useRef(null);
 
@@ -1042,14 +1069,14 @@
           if (moved < 0.15) return;
         }
         lastGeocodeRef.current = { lat, lng };
-        setAddress((prev) => ({ pref: prev.pref, city: prev.city || '取得中...', full: prev.full, status: 'loading' }));
+        setAddress((prev) => ({ ...prev, city: prev.city || '取得中...', status: 'loading' }));
         try {
           const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&zoom=12&addressdetails=1&accept-language=ja`);
           const data = await res.json();
           const ext = extractJpAddress(data && data.address);
-          setAddress({ pref: ext.pref, city: ext.city, full: ext.full, status: 'ok' });
+          setAddress({ pref: ext.pref, city: ext.city, full: ext.full, raw: ext.raw, status: 'ok' });
         } catch (e) {
-          setAddress({ pref: '位置情報', city: '住所取得エラー', full: '', status: 'error' });
+          setAddress({ pref: '位置情報', city: '住所取得エラー', full: '', raw: {}, status: 'error' });
         }
       }, []);
 
@@ -1062,16 +1089,19 @@
         }
         lastOsmFetchRef.current = { lat, lng };
         setNearbyOsm({ items: [], status: 'loading', errorMsg: '' });
+        
+        // POTA/SOTA参照タグも取得できるよう out tags center を指定
         const query = [
           '[out:json][timeout:15];',
           '(',
-          `node["natural"="peak"]["name"](around:25000,${lat},${lng});`,
-          `way["boundary"="national_park"]["name"](around:25000,${lat},${lng});`,
-          `way["leisure"="nature_reserve"]["name"](around:15000,${lat},${lng});`,
-          `node["leisure"="park"]["name"](around:8000,${lat},${lng});`,
+          `node["natural"="peak"](around:25000,${lat},${lng});`,
+          `way["boundary"="national_park"](around:25000,${lat},${lng});`,
+          `way["leisure"="nature_reserve"](around:15000,${lat},${lng});`,
+          `node["leisure"="park"](around:8000,${lat},${lng});`,
           ');',
-          'out center 40;'
+          'out tags center 40;'
         ].join('');
+        
         try {
           const res = await fetch('https://overpass-api.de/api/interpreter', {
             method: 'POST',
@@ -1090,9 +1120,16 @@
             if (!name || eLat === null || eLng === null || seen[name]) return;
             seen[name] = true;
             const isPeak = tags.natural === 'peak';
+            
+            // OSMのタグからPOTA/SOTA情報があれば抽出を試みる
+            let refId = tags['ref:pota'] || tags['pota'] || tags['ref:sota'] || tags['sota'] || tags['ref'] || '';
+            if (!refId && isPeak && tags.ele) refId = `標高 ${tags.ele}m`;
+            if (!refId && tags.boundary === 'national_park') refId = '国立/自然公園';
+            if (!refId) refId = 'OSM';
+
             items.push({
               type: isPeak ? '山頂' : '公園',
-              id: isPeak && tags.ele ? `標高 ${tags.ele}m` : (tags.boundary === 'national_park' ? '国立/自然公園' : 'OSM'),
+              id: refId,
               name,
               dist: haversineKm(lat, lng, eLat, eLng),
               bearing: bearingDeg(lat, lng, eLat, eLng)
@@ -1144,9 +1181,7 @@
 
       // Derived Area & JCC match from Built-in DB
       const area = PREF_TO_AREA[address.pref] || '-';
-      const matchedJcc = address.status === 'ok'
-        ? BUILTIN_JCC_DB.find((r) => address.city && r.city && (address.city === r.city || r.city.indexOf(address.city) !== -1) && (!r.pref || r.pref === address.pref))
-        : null;
+      const matchedJcc = address.status === 'ok' ? matchJccToAddress(address) : null;
 
       const handleSaveManualJcc = (code) => {
         setManualJcc(code);
